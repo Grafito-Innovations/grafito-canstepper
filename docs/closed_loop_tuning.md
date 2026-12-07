@@ -541,6 +541,7 @@ arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
 | **1.10** | **200-step MT6701 encoder LUT** (calibrate, persist, interpolate) |
 | **1.11** | **7-segment S-curve + acceleration feedforward (`pid_ka`)** |
 | **1.12** | Factory defaults from the 1.11 bench: accel 1440, Kp 10, Kd 0.35, Ka 0.04 |
+| **1.17** | Braking authority: step-generator ramp at 3 × `cl_max_accel`, so the PID's 2 × amax braking command is followed; PID keeps steering through reversals (no stop-then-reverse); settle speed capped at √(2·amax·tolerance). Parameter defaults unchanged from 1.12. Measurements on this page were taken on 1.11/1.12. |
 
 ---
 
@@ -556,5 +557,5 @@ arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
 | Minimum cruise ratio | Klipper short zigzags | Not yet |
 | Pressure advance | Klipper extruder | N/A for pure axes |
 
-Precision work should ship the 1.12 defaults (S-curve + Ka + LUT). Raise
+Precision work should ship the 1.12 defaults (S-curve + Ka + LUT; unchanged in 1.17). Raise
 current/µsteps only for short open-loop speed tests, then restore.

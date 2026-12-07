@@ -51,6 +51,17 @@ Example — command node 1 to 180°: `44 0 0000000000C06640`
 - The bridging node executes bridged frames addressed to it (or broadcast)
   *and* re-transmits them on CAN; every frame it sees on the bus, plus its own
   telemetry, is printed to the port.
+- fw ≥1.13: `OTA_DATA` frames received from the bus are not printed.
+- fw ≥1.15: while any Wi-Fi client is connected to the board's access point,
+  the board prints **no** frames to the port (lines sent by the host are
+  still bridged). See [flashing.md §8](flashing.md#8-firmware-updates-without-usb-ota).
+
+### Transmit behaviour (fw 1.17)
+
+Telemetry frames are queued with no wait; `EVENT` frames wait at most 2 ms
+for room in the CAN transmit queue. Frames bridged from USB are queued with
+no wait. A node alone on a bus with no other node to acknowledge its frames
+therefore keeps its control loop running at full rate.
 
 ## Commands (msg_id 0–31)
 
@@ -73,7 +84,11 @@ Example — command node 1 to 180°: `44 0 0000000000C06640`
 | 14 | `FOLLOW_SYNC` | — | Recapture leader/local zero offset on the next leader frame. |
 | 15 | `SET_POSITION` | `f64` deg | Stop and label the current physical shaft position with this logical angle; no motion. |
 | 16 | `LUT` | `u8` action | Encoder LUT (fw ≥1.10): 0 = 200-step bidir calibration, 1 = enable, 2 = disable, 3 = clear. Calibration emits `LUT_DONE` / `LUT_FAILED`. |
-| 17–31 | reserved | | Ignored. |
+| 17 | `OTA_BEGIN` | `u32` size, `u32` crc32 | Start a CAN firmware update (fw ≥1.13). **Unicast only**; ignored as broadcast. See [Firmware update over CAN](#firmware-update-over-can-fw-113). |
+| 18 | `OTA_DATA` | `u8` seq, up to 7 data bytes | Next image chunk (fw ≥1.13). |
+| 19 | `OTA_FINISH` | `u32` size, `u32` crc32 | Verify, commit and reboot into the new image (fw ≥1.13). |
+| 20 | `OTA_ABORT` | — | Drop the update session; keep the running image (fw ≥1.13). |
+| 21–31 | reserved | | Ignored. |
 
 ### Homing (`HOME`)
 
@@ -156,7 +171,8 @@ never firmware clamps**. Persisted only on `SAVE_CONFIG`; loaded at power-on.
 | 42 | `ENC_COUNTS` | `i64` multi-turn counts (16384/rev) | RTR |
 | 43 | `PID_STATUS` | `u8` state (0 idle, 1 running, 2 settled, 3 fault), `u8` fault, `f32` output deg/s | fast rate (closed loop), RTR |
 | 44 | `LUT_STATUS` | `u8` valid, `u8` enabled, `u16` n, `f32` peak INL deg | RTR (fw ≥1.10) |
-| 45–63 | reserved | | |
+| 45 | `OTA_STATUS` | `u8` state, `u8` err, `u8` last_seq, `u8` rsvd, `u32` bytes_ok | During a CAN update, RTR (fw ≥1.13) |
+| 46–63 | reserved | | |
 
 ### STATUS flag bits (byte 0)
 
@@ -173,14 +189,16 @@ never firmware clamps**. Persisted only on `SAVE_CONFIG`; loaded at power-on.
 ### Modes / faults / events
 
 - **mode**: 0 idle, 1 position, 2 velocity, 3 homing, 4 following,
-  5 encoder LUT calibration.
+  5 encoder LUT calibration, 6 firmware update (fw ≥1.13).
 - **fault**: 0 none, 1 encoder invalid, 2 no progress (mechanical stall in
   closed loop), 3 homing timeout, 4 TMC over-temperature shutdown (OT),
   5 TMC short (S2G / low-side).
 - **event**: 1 boot, 2 endstop hit, 3 endstop released, 4 stall, 5 homing
   done, 6 homing failed, 7 move done, 8 e-stop, 9 fault, 10 LUT done
   (`data` = peak INL deg), 11 LUT failed (`detail`: 1 not ready/estop,
-  2 encoder, 3 table invalid, 4 busy). `data` is usually the position
+  2 encoder, 3 table invalid, 4 busy, 5 HOME/endstop active during
+  calibration — fw ≥1.16 keeps the endstop armed and aborts the calibration
+  instead of driving into the switch). `data` is usually the position
   (deg) at the event (OT fault may carry MCU temp °C).
 
 ### DRIVER payload (msg_id 37, firmware ≥1.4)
@@ -223,8 +241,16 @@ When `closed_loop = 1` and the node receives `MOVE_ABS` / `MOVE_REL`:
    feedforward `v_ff(t)`, and acceleration feedforward `a_ff(t)`.
 3. **Track** with acceleration FF plus a light PID on the residual:  
    `v_cmd = v_ff + Ka·a_ff + Kp·(r − encoder) + Ki·∫ − Kd·v_meas`.
+   `v_cmd` may change at most at the rate `amax` (deg/s²) when speeding up
+   and `2·amax` when braking or reversing. fw 1.17 runs the step generator's own ramp at
+   `3·amax`, so the motor can actually follow that braking command, and a
+   direction reversal is ramped through zero by the same limit while the PID
+   keeps steering (earlier firmware stopped, then reversed, with no correction
+   in between).
 4. **Settle** when the plan is finished, `|target − encoder| ≤ pid_tolerance`,
-   and measured speed is low → emit `MOVE_DONE` (`EVT` 7).
+   and measured speed is below
+   `max(12 deg/s, min(0.06·vmax, √(2·amax·pid_tolerance)))` (fw 1.17; earlier
+   firmware used `max(12 deg/s, 0.06·vmax)`) → emit `MOVE_DONE` (`EVT` 7).
 
 Optional 200-step MT6701 LUT (`lut_enable`, fw ≥1.10) linearizes magnetic
 detent INL before the PID sees the encoder.
@@ -238,6 +264,57 @@ toward the live leader target (not a re-planned S-curve each frame).
 
 Tuning guide, hardware matrix (current / microsteps / chopper mode), and
 production recommendations: **[closed_loop_tuning.md](closed_loop_tuning.md)**.
+
+## Firmware update over CAN (fw ≥1.13)
+
+Writes a new application image into the idle OTA slot of the default
+partition scheme (two 0x140000-byte app slots) and reboots into it. NVS is
+not touched, so node ID, parameters, PID and LUT survive. The image is the
+application `.bin` (first byte `0xE9`), as flashed at `0x10000`, not a full
+flash dump. The Python package 0.2.3 does not implement this procedure.
+
+`OTA_STATUS` (telemetry 45):
+
+| Field | Values |
+|---|---|
+| `state` | 0 idle, 1 receiving, 2 ok (reboot follows), 3 error |
+| `err` | 0 none, 1 busy, 2 size, 3 magic (first byte not `0xE9`), 4 sequence, 5 write, 6 CRC, 7 not begun, 8 flash, 9 aborted |
+| `last_seq` | Last accepted `OTA_DATA` sequence number |
+| `bytes_ok` | Image bytes written to flash so far |
+
+Procedure (one node at a time, unicast):
+
+1. `OTA_BEGIN` with the image size and its CRC-32 (IEEE 802.3 / zlib
+   `crc32`). The node stops motion, disables the driver, cancels homing,
+   following and LUT calibration, switches to mode 6, stops periodic
+   telemetry and answers `OTA_STATUS` receiving. It answers error instead if
+   an update is already running (busy), if the size is below 256 bytes or
+   larger than the OTA slot (size), or if the slot cannot be opened (flash).
+2. `OTA_DATA` frames: `seq` starts at 0 and wraps at 256; each frame carries
+   up to 7 image bytes (the node takes `min(7, remaining)`, so the last frame
+   may be padded). After every 8th frame, and after the frame that completes
+   the image, the node writes the buffered window to flash and answers
+   `OTA_STATUS` receiving with the new `bytes_ok`. Wait for that answer
+   before sending the next window.
+3. If a frame arrives with an unexpected `seq`, the node discards the
+   unwritten window, answers error 4 (sequence) and keeps the session open.
+   It then expects `seq = (bytes_ok / 7) mod 256`; resend from image offset
+   `bytes_ok`.
+4. `OTA_FINISH` with the same size and CRC-32. The node checks the byte count
+   and the CRC of what it wrote, commits the slot, answers `OTA_STATUS` ok and
+   reboots about 40 ms later. A size or CRC mismatch answers error and ends
+   the session; the running image stays.
+5. `OTA_ABORT` (or an `ESTOP`) ends the session at any time; the node answers
+   error 9 and keeps the running image.
+
+A remote request (RTR) on telemetry 45 returns `OTA_STATUS` with state idle
+or receiving. Update remote nodes before the node that bridges USB, because
+the bridging node's reboot drops the USB connection.
+
+The same application image can also be uploaded over the board's Wi-Fi
+access point (fw ≥1.15). That path has no authentication; read the security
+warning in [flashing.md §8](flashing.md#8-firmware-updates-without-usb-ota)
+before deploying GCSP 1.17.
 
 ## Leader / follower
 
