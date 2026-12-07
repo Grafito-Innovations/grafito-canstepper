@@ -23,6 +23,13 @@
  *    telemetry (gear ratio, invert, optional encoder correction).
  *  - CAN bus-off self-recovery (a node powered alone must not go mute).
  *  - USB serial <-> CAN bridge so a host can drive the whole bus from any node.
+ *  - CAN application OTA (fw ≥1.13): unicast OTA_BEGIN/DATA/FINISH into the
+ *    idle OTA slot, then reboot; NVS (node id, PID, LUT) is not erased.
+ *    fw ≥1.14 buffers a window in RAM and writes flash only at ACK so a 4 KiB
+ *    sector erase cannot overflow the TWAI FIFO.
+ *  - SoftAP HTTP OTA (fw ≥1.15): hotspot Grafito-XXXX / grafito123, POST
+ *    /ota with the same .ino.bin. Bench-only; not a substitute for CAN OTA
+ *    on a daisy-chain.
  *
  * Build (Arduino IDE / arduino-cli, esp32 core, board: ESP32C3 Dev Module):
  *  - Tools > USB CDC On Boot: Enabled
@@ -48,6 +55,10 @@
 #include <TMC2209.h>
 #include <SPI.h>
 #include <Preferences.h>
+#include <Update.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include "esp_ota_ops.h"
 #include "driver/twai.h"
 #include <math.h>
 #include <stdint.h>
@@ -57,7 +68,7 @@
 // Firmware / protocol identity
 // ============================================================================
 static const uint8_t FW_MAJOR  = 1;
-static const uint8_t FW_MINOR  = 12;  // 1.12: measured precision defaults (S-curve+Ka+LUT)
+static const uint8_t FW_MINOR  = 17;  // 1.17: CL braking authority; PID active through reversal; non-blocking CAN TX
 static const uint8_t PROTO_VER = 1;
 
 // ============================================================================
@@ -97,6 +108,10 @@ enum Cmd : uint8_t {
   CMD_FOLLOW_SYNC   = 14,
   CMD_SET_POSITION  = 15,  // f64 logical angle here; shaft does not move
   CMD_LUT           = 16,  // u8 action: 0 cal, 1 enable, 2 disable, 3 clear
+  CMD_OTA_BEGIN     = 17,  // u32 size, u32 crc32 (IEEE); not broadcast
+  CMD_OTA_DATA      = 18,  // u8 seq, 7 payload bytes (last chunk padded)
+  CMD_OTA_FINISH    = 19,  // u32 size, u32 crc32 (echo)
+  CMD_OTA_ABORT     = 20,
 };
 
 enum Tel : uint8_t {
@@ -113,6 +128,7 @@ enum Tel : uint8_t {
   TEL_ENC_COUNTS    = 42,  // i64 multi-turn encoder counts (RTR)
   TEL_PID_STATUS    = 43,  // u8 state, u8 fault, f32 output deg/s
   TEL_LUT_STATUS    = 44,  // u8 valid, u8 enabled, u16 n, f32 peak_inl_deg
+  TEL_OTA_STATUS    = 45,  // u8 state, u8 err, u8 last_seq, u8 rsvd, u32 bytes_ok
 };
 
 // TEL_DRIVER layout (little-endian, 8 bytes) — GCSP fw ≥1.4
@@ -145,7 +161,7 @@ enum Event : uint8_t {
 
 enum Mode : uint8_t {
   MODE_IDLE = 0, MODE_POSITION = 1, MODE_VELOCITY = 2,
-  MODE_HOMING = 3, MODE_FOLLOW = 4, MODE_LUT = 5,
+  MODE_HOMING = 3, MODE_FOLLOW = 4, MODE_LUT = 5, MODE_OTA = 6,
 };
 
 enum Fault : uint8_t {
@@ -317,7 +333,12 @@ static const uint32_t PID_SETTLE_MS = 80;
 static const uint32_t PID_STALL_TIMEOUT_MS = 3000;
 static const float    PID_SETTLE_VEL_FRAC = 0.06f;
 static const float    PID_SETTLE_VEL_MIN  = 12.0f;
-static uint8_t  pidState = 0;          // 0 idle, 1 running, 2 settled, 3 fault
+// Step-generator ramp vs the S-curve amax. The plan accelerates at 1×amax and
+// the PID may brake at PID_DECEL_FACTOR×amax; the generator must exceed both
+// or the PID's commanded speed is not what the motor is actually doing.
+static const float    PID_DECEL_FACTOR    = 2.0f;
+static const float    CL_STEP_ACCEL_FACTOR = 3.0f;
+static uint8_t  pidState = 0;         // 0 idle, 1 running, 2 settled, 3 fault
 static float    pidOutDegS = 0.0f;
 static float    pidErrDeg = 0.0f;      // target − measured (telemetry)
 static float    pidIntegral = 0.0f;
@@ -327,7 +348,7 @@ static uint32_t pidPrevUs = 0;
 static uint32_t pidSettleStartMs = 0;
 static float    pidBestErr = 1e30f;
 static uint32_t pidProgressMs = 0;
-static bool     pidStopping = false;   // waiting for stop before reversing
+static bool     pidStopping = false;   // waiting for a retarget forceStop() to finish
 
 // Rest-to-rest 7-segment S-curve (finite jerk) + velocity/accel feedforward.
 // POSITION moves plan once at beginPositionMove; FOLLOW uses online braking.
@@ -393,6 +414,32 @@ static uint32_t slowTelMs = 0;
 // serial bridge line buffer
 static char   lineBuf[80];
 static size_t lineLen = 0;
+
+// CAN application OTA (fw ≥1.13)
+enum OtaSt : uint8_t { OTA_ST_IDLE = 0, OTA_ST_RX = 1, OTA_ST_OK = 2, OTA_ST_ERR = 3 };
+enum OtaE : uint8_t {
+  OTA_E_NONE = 0, OTA_E_BUSY = 1, OTA_E_SIZE = 2, OTA_E_MAGIC = 3,
+  OTA_E_SEQ = 4, OTA_E_WRITE = 5, OTA_E_CRC = 6, OTA_E_NOT_BEGIN = 7,
+  OTA_E_FLASH = 8, OTA_E_ABORT = 9
+};
+static const uint8_t OTA_CHUNK = 7;
+static const uint8_t OTA_WINDOW = 8;
+static bool     otaActive = false;
+static bool     wifiOtaActive = false;
+static uint32_t otaSize = 0;
+static uint32_t otaCrcExpect = 0;
+static uint32_t otaCrc = 0;
+static uint32_t otaWritten = 0;
+static uint8_t  otaExpectSeq = 0;
+static uint32_t otaPackets = 0;
+static uint8_t  otaLastSeq = 0;
+static uint8_t  otaBuf[OTA_WINDOW * OTA_CHUNK];
+static uint8_t  otaBufLen = 0;
+
+static void otaAbortCmd();
+static void otaEndSession();
+static void wifiOtaService();
+static void wifiOtaStart();
 
 // ============================================================================
 // Small helpers
@@ -547,6 +594,8 @@ static bool canStart() {
 
 static void serialPrintFrame(uint32_t id, bool rtr, const uint8_t *data, uint8_t len) {
   if (!Serial) return;
+  // USB CDC print of every CAN frame starves lwIP while a SoftAP client is OTA'ing.
+  if (WiFi.softAPgetStationNum() > 0) return;
   char out[48];
   int n = snprintf(out, sizeof(out), "%lX %d ", (unsigned long)id, rtr ? 1 : 0);
   for (uint8_t i = 0; i < len && n < (int)sizeof(out) - 3; i++)
@@ -555,13 +604,18 @@ static void serialPrintFrame(uint32_t id, bool rtr, const uint8_t *data, uint8_t
   Serial.print(out);
 }
 
-static void canSend(uint8_t msgId, const void *data, uint8_t len) {
+// Never block the control loop on CAN TX. With no other node to ACK (a lone
+// board on USB, CAN cable unplugged) the TX queue stays full; a 20 ms wait
+// per frame used to stall loop() to ~15 Hz and wreck the 200 Hz PID. The
+// frame still reaches a USB host through serialPrintFrame().
+static void canSend(uint8_t msgId, const void *data, uint8_t len,
+                    TickType_t wait = 0) {
   twai_message_t m;
   memset(&m, 0, sizeof(m));
   m.identifier = ((uint32_t)nodeId << 6) | msgId;
   m.data_length_code = len > 8 ? 8 : len;
   if (data && len) memcpy(m.data, data, m.data_length_code);
-  twai_transmit(&m, 0);
+  twai_transmit(&m, wait);
   serialPrintFrame(m.identifier, false, m.data, m.data_length_code);
 }
 
@@ -609,7 +663,7 @@ static void sendEvent(uint8_t evt, uint8_t detail, float data) {
   uint8_t p[8] = {0};
   p[0] = evt; p[1] = detail;
   memcpy(p + 2, &data, 4);
-  canSend(TEL_EVENT, p, 6);
+  canSend(TEL_EVENT, p, 6, pdMS_TO_TICKS(2));   // rare + important: brief grace
 }
 
 // Cached last TMC DRV_STATUS / GSTAT snapshot for diagnostics + fault latch.
@@ -833,6 +887,7 @@ static void setDriverEnabled(bool en) {
 }
 
 static void emergencyStop() {
+  if (otaActive) otaAbortCmd();
   if (lutPhase) lutFail(1);
   stopImmediate();
   driverEnabled = false;
@@ -1140,7 +1195,10 @@ static void pidService() {
   float ki = pf(P_PID_KI);
   float kd = pf(P_PID_KD);
   uint32_t nowMs = millis();
-  float settleVel = fmaxf(PID_SETTLE_VEL_MIN, PID_SETTLE_VEL_FRAC * vmax);
+  // Only call it settled at a speed that can still stop inside tol at amax;
+  // a pure fraction of vmax lets fast profiles "settle" while sweeping past.
+  float settleVel = fmaxf(PID_SETTLE_VEL_MIN,
+                          fminf(PID_SETTLE_VEL_FRAC * vmax, sqrtf(2.0f * amax * tol)));
   float absVel = fabsf(pidVelFilt);
 
   // --- Reference + feedforward ----------------------------------------------
@@ -1175,8 +1233,9 @@ static void pidService() {
   // --- Settle ---------------------------------------------------------------
   bool planComplete = !isPos || !trajActive || trajDone;
   if (planComplete && absTargetErr <= tol && absVel <= settleVel) {
-    if (stepper->isRunning()) { stepper->stopMove(); pidStopping = true; }
-    else pidStopping = false;
+    // Ramp down at the braking rate; the loop keeps running, so if the
+    // shaft drifts out of tol the next tick drives it straight back.
+    if (stepper->isRunning()) stepper->stopMove();
     cmdDirSign = 0;
     pidOutDegS = 0.0f;
     pidIntegral *= 0.85f;
@@ -1236,23 +1295,16 @@ static void pidService() {
     pidIntegral = integ;
   }
 
-  // Rate-limit command (match amax; stronger decel authority).
+  // Rate-limit command (match amax; stronger decel authority). This also
+  // ramps a reversal through zero, so no separate stop-then-reverse step.
   float maxAcc = amax * dt;
-  float maxDec = amax * 2.0f * dt;
+  float maxDec = amax * PID_DECEL_FACTOR * dt;
   float prev = pidOutDegS;
   float delta = out - prev;
   bool isDecel = (fabsf(out) < fabsf(prev)) || (out * prev < 0.0f);
   float maxDelta = isDecel ? maxDec : maxAcc;
   if (delta >  maxDelta) out = prev + maxDelta;
   if (delta < -maxDelta) out = prev - maxDelta;
-
-  // No instantaneous reverse while the step engine is still moving.
-  if (cmdDirSign != 0 && out * (float)cmdDirSign < 0.0f && fabsf(prev) > 1.0f) {
-    out = 0.0f;
-    delta = out - prev;
-    if (delta >  maxDec) out = prev + maxDec;
-    if (delta < -maxDec) out = prev - maxDec;
-  }
 
   float floorDegS = 360.0f / ((float)pu(P_STEPS_PER_REV) * (float)pu(P_MICROSTEPS));
   if (absTargetErr > fmaxf(tol * 4.0f, 1.0f) && fabsf(out) < floorDegS) {
@@ -1271,28 +1323,20 @@ static void pidService() {
     cmdDirSign = 0;
   }
 
+  // The rate limiter has already brought |out| to ~0, so this stop is short.
+  // Don't wait on it: the next tick re-commands whatever the loop needs.
   if (dir == 0) {
-    if (stepper->isRunning()) {
-      stepper->stopMove();
-      pidStopping = true;
-    } else {
-      cmdDirSign = 0;
-    }
+    if (stepper->isRunning()) stepper->stopMove();
+    cmdDirSign = 0;
     pidOutDegS = 0.0f;
     return;
   }
 
-  if (cmdDirSign != 0 && dir != cmdDirSign) {
-    if (stepper->isRunning()) {
-      stepper->stopMove();
-      pidStopping = true;
-      pidOutDegS = 0.0f;
-      return;
-    }
-    cmdDirSign = 0;
-  }
-
-  int32_t aSteps = (int32_t)llround(fabsf(amax) * stepsPerDeg());
+  // A direction change goes straight to runForward()/runBackward():
+  // FastAccelStepper decelerates and reverses at the generator ramp below
+  // while the PID keeps steering every tick (fw ≤1.16 stopped and coasted
+  // blind at 1×amax here, overshooting by v²/2a).
+  int32_t aSteps = (int32_t)llround(fabsf(amax) * CL_STEP_ACCEL_FACTOR * stepsPerDeg());
   stepper->setAcceleration(aSteps < 1 ? 1 : aSteps);
   uint32_t hz = (uint32_t)llround(fabsf(out) * stepsPerDeg());
   stepper->setSpeedInHz(hz < 1 ? 1 : hz);
@@ -1337,7 +1381,15 @@ static void endstopService() {
                 (unsigned)pu(P_ENDSTOP_ENABLE),
                 (unsigned)pu(P_ENDSTOP_ACTIVE_HIGH));
 
-  if (mode == MODE_LUT) return;
+  if (mode == MODE_LUT) {
+    // LUT used to ignore HOME (and even disabled the input). On a machine
+    // that is a hard crash into the flag. Abort the cal instead.
+    if (active && pu(P_ENDSTOP_ENABLE)) {
+      stopImmediate();
+      lutFail(5);
+    }
+    return;
+  }
   if (!pu(P_ENDSTOP_ENABLE)) return;
 
   if (active) {
@@ -1614,7 +1666,7 @@ static void lutBegin() {
   lutSavedHold = pu(P_HOLD_CURRENT);
   lutSavedEndstop = pu(P_ENDSTOP_ENABLE);
   params[P_CLOSED_LOOP].u = 0;
-  params[P_ENDSTOP_ENABLE].u = 0;
+  // Keep HOME armed. lutService / endstopService abort the cal on a hit.
   uint32_t hold = pu(P_RUN_CURRENT);
   if (hold < 25) hold = 25;
   params[P_HOLD_CURRENT].u = hold;
@@ -1634,6 +1686,7 @@ static void lutBegin() {
 static void lutService() {
   if (lutPhase == 0 || mode != MODE_LUT || !stepper) return;
   if (estopLatched) { lutFail(1); return; }
+  if (endstopActive && pu(P_ENDSTOP_ENABLE)) { lutFail(5); return; }
   if (stepper->isRunning()) return;
   if ((int32_t)(millis() - lutWaitMs) < 0) return;
 
@@ -1868,6 +1921,181 @@ static void paramsSaveNvs() {
 }
 
 // ============================================================================
+// CAN application OTA (ESP-IDF dual slot + Arduino Update)
+// ============================================================================
+static uint32_t crc32_ieee(uint32_t crc, const uint8_t *buf, size_t len) {
+  crc ^= 0xFFFFFFFFu;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= buf[i];
+    for (int k = 0; k < 8; k++)
+      crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1)));
+  }
+  return crc ^ 0xFFFFFFFFu;
+}
+
+static void sendOtaStatus(uint8_t state, uint8_t err) {
+  uint8_t p[8] = {0};
+  p[0] = state;
+  p[1] = err;
+  p[2] = otaLastSeq;
+  memcpy(p + 4, &otaWritten, 4);
+  canSend(TEL_OTA_STATUS, p, 8);
+}
+
+static bool otaFlush() {
+  if (otaBufLen == 0) return true;
+  if (Update.write(otaBuf, otaBufLen) != otaBufLen) {
+    sendOtaStatus(OTA_ST_ERR, OTA_E_WRITE);
+    otaEndSession();
+    return false;
+  }
+  otaCrc = crc32_ieee(otaCrc, otaBuf, otaBufLen);
+  otaWritten += otaBufLen;
+  otaBufLen = 0;
+  return true;
+}
+
+static void otaEndSession() {
+  if (otaActive) Update.abort();
+  otaActive = false;
+  otaSize = 0;
+  otaWritten = 0;
+  otaPackets = 0;
+  otaExpectSeq = 0;
+  otaLastSeq = 0;
+  otaCrc = 0;
+  otaCrcExpect = 0;
+  otaBufLen = 0;
+  if (mode == MODE_OTA) mode = MODE_IDLE;
+}
+
+static void otaAbortCmd() {
+  if (!otaActive) return;
+  otaEndSession();
+  sendOtaStatus(OTA_ST_ERR, OTA_E_ABORT);
+}
+
+static void otaBegin(const uint8_t *d, uint8_t len) {
+  if (len < 8) return;
+  uint32_t size, crc;
+  memcpy(&size, d, 4);
+  memcpy(&crc, d + 4, 4);
+  if (otaActive || wifiOtaActive) {
+    sendOtaStatus(OTA_ST_ERR, OTA_E_BUSY);
+    return;
+  }
+  const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+  uint32_t maxSz = part ? part->size : 0;
+  if (size < 256 || maxSz == 0 || size > maxSz) {
+    sendOtaStatus(OTA_ST_ERR, OTA_E_SIZE);
+    return;
+  }
+  if (lutPhase) lutFail(1);
+  stopImmediate();
+  setDriverEnabled(false);
+  followEnabled = false;
+  homingPhase = 0;
+  if (!Update.begin(size, U_FLASH)) {
+    sendOtaStatus(OTA_ST_ERR, OTA_E_FLASH);
+    return;
+  }
+  otaActive = true;
+  otaSize = size;
+  otaCrcExpect = crc;
+  otaCrc = 0;
+  otaWritten = 0;
+  otaExpectSeq = 0;
+  otaPackets = 0;
+  otaLastSeq = 0;
+  otaBufLen = 0;
+  mode = MODE_OTA;
+  sendOtaStatus(OTA_ST_RX, OTA_E_NONE);
+}
+
+static void otaData(const uint8_t *d, uint8_t len) {
+  if (!otaActive) {
+    sendOtaStatus(OTA_ST_ERR, OTA_E_NOT_BEGIN);
+    return;
+  }
+  if (len < 2) {
+    sendOtaStatus(OTA_ST_ERR, OTA_E_WRITE);
+    return;
+  }
+  uint8_t seq = d[0];
+  if (seq != otaExpectSeq) {
+    otaBufLen = 0;
+    otaPackets = otaWritten / OTA_CHUNK;
+    otaExpectSeq = (uint8_t)(otaPackets & 0xFF);
+    sendOtaStatus(OTA_ST_ERR, OTA_E_SEQ);
+    return;
+  }
+  uint32_t remain = otaSize - otaWritten - otaBufLen;
+  uint8_t n = OTA_CHUNK;
+  if ((uint8_t)(len - 1) < n) n = (uint8_t)(len - 1);
+  if (n > remain) n = (uint8_t)remain;
+  if (otaWritten == 0 && otaBufLen == 0 && n > 0 && d[1] != 0xE9) {
+    sendOtaStatus(OTA_ST_ERR, OTA_E_MAGIC);
+    otaEndSession();
+    return;
+  }
+  if (n) {
+    if ((uint16_t)otaBufLen + n > sizeof(otaBuf)) {
+      sendOtaStatus(OTA_ST_ERR, OTA_E_WRITE);
+      otaEndSession();
+      return;
+    }
+    memcpy(otaBuf + otaBufLen, d + 1, n);
+    otaBufLen = (uint8_t)(otaBufLen + n);
+  }
+  otaLastSeq = seq;
+  otaExpectSeq = (uint8_t)(seq + 1);
+  otaPackets++;
+  const bool window_full = (otaPackets % OTA_WINDOW) == 0;
+  const bool image_done = (otaWritten + otaBufLen) >= otaSize;
+  if (window_full || image_done) {
+    if (!otaFlush()) return;
+    sendOtaStatus(OTA_ST_RX, OTA_E_NONE);
+  }
+}
+
+static void otaFinish(const uint8_t *d, uint8_t len) {
+  if (!otaActive) {
+    sendOtaStatus(OTA_ST_ERR, OTA_E_NOT_BEGIN);
+    return;
+  }
+  if (!otaFlush()) return;
+  if (otaWritten != otaSize) {
+    sendOtaStatus(OTA_ST_ERR, OTA_E_SIZE);
+    otaEndSession();
+    return;
+  }
+  if (otaCrc != otaCrcExpect) {
+    sendOtaStatus(OTA_ST_ERR, OTA_E_CRC);
+    otaEndSession();
+    return;
+  }
+  if (len >= 8) {
+    uint32_t size, crc;
+    memcpy(&size, d, 4);
+    memcpy(&crc, d + 4, 4);
+    if (size != otaSize || crc != otaCrcExpect) {
+      sendOtaStatus(OTA_ST_ERR, OTA_E_CRC);
+      otaEndSession();
+      return;
+    }
+  }
+  if (!Update.end()) {
+    sendOtaStatus(OTA_ST_ERR, OTA_E_FLASH);
+    otaEndSession();
+    return;
+  }
+  otaActive = false;
+  sendOtaStatus(OTA_ST_OK, OTA_E_NONE);
+  delay(40);
+  ESP.restart();
+}
+
+// ============================================================================
 // Command dispatch
 // ============================================================================
 static void handleRtr(uint8_t msgId) {
@@ -1883,6 +2111,9 @@ static void handleRtr(uint8_t msgId) {
     case TEL_ENC_COUNTS:    encoderUpdate(); sendEncCounts(); break;
     case TEL_PID_STATUS:    sendPidStatus(); break;
     case TEL_LUT_STATUS:    sendLutStatus(); break;
+    case TEL_OTA_STATUS:
+      sendOtaStatus(otaActive ? OTA_ST_RX : OTA_ST_IDLE, OTA_E_NONE);
+      break;
     default: break;
   }
 }
@@ -2025,6 +2256,10 @@ static void handleCommand(uint8_t msgId, const uint8_t *d, uint8_t len) {
         }
       }
       break;
+    case CMD_OTA_BEGIN: otaBegin(d, len); break;
+    case CMD_OTA_DATA:  otaData(d, len); break;
+    case CMD_OTA_FINISH: otaFinish(d, len); break;
+    case CMD_OTA_ABORT: otaAbortCmd(); break;
     default: break;
   }
 }
@@ -2041,6 +2276,7 @@ static void dispatchFrame(uint32_t id, bool rtr, const uint8_t *data, uint8_t le
   }
 
   if (target != nodeId && target != 0) return;
+  if (target == 0 && msgId >= CMD_OTA_BEGIN && msgId <= CMD_OTA_ABORT) return;
   if (rtr) handleRtr(msgId);
   else if (msgId < 32) handleCommand(msgId, data, len);
 }
@@ -2107,7 +2343,7 @@ static void serialLineExecute(char *line) {
   m.rtr = rtr ? 1 : 0;
   m.data_length_code = rtr ? 8 : len;
   if (!rtr) memcpy(m.data, data, len);
-  twai_transmit(&m, 0);
+  twai_transmit(&m, 0);   // see canSend(): never stall loop() on a dead bus
 }
 
 static void serialService() {
@@ -2131,6 +2367,7 @@ static void serialService() {
 // Telemetry scheduler
 // ============================================================================
 static void telemetryService() {
+  if (otaActive) return;
   uint32_t now = millis();
   uint32_t fastHz = pu(P_FAST_RATE_HZ);
   uint32_t slowHz = pu(P_SLOW_RATE_HZ);
@@ -2150,6 +2387,112 @@ static void telemetryService() {
     if (followEnabled) sendFollowStatus();
     sendCanHealth();
   }
+}
+
+// ============================================================================
+// SoftAP HTTP OTA (fw ≥1.15) — same .ino.bin as CAN OTA
+// ============================================================================
+static const char *WIFI_OTA_PASS = "grafito123";
+static const IPAddress WIFI_OTA_IP(192, 168, 4, 1);
+static WebServer wifiOtaServer(80);
+static char wifiOtaSsid[20];
+static bool wifiOtaArmed = false;
+static bool wifiOtaSawHdr = false;
+
+static void wifiOtaPrepare() {
+  if (lutPhase) lutFail(1);
+  stopImmediate();
+  setDriverEnabled(false);
+  followEnabled = false;
+  homingPhase = 0;
+  mode = MODE_OTA;
+  wifiOtaActive = true;
+}
+
+static void wifiOtaStart() {
+  uint64_t mac = ESP.getEfuseMac();
+  snprintf(wifiOtaSsid, sizeof(wifiOtaSsid), "Grafito-%04X", (unsigned)(mac & 0xFFFF));
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_AP);
+  WiFi.setSleep(false);
+  WiFi.softAPConfig(WIFI_OTA_IP, WIFI_OTA_IP, IPAddress(255, 255, 255, 0));
+  bool ok = WiFi.softAP(wifiOtaSsid, WIFI_OTA_PASS, 1, 0, 4);
+
+  wifiOtaServer.on("/", HTTP_GET, []() {
+    char page[480];
+    snprintf(page, sizeof(page),
+             "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+             "<title>CANStepper OTA</title><h1>GCSP %u.%u</h1>"
+             "<p>POST the Arduino <code>.ino.bin</code> (magic 0xE9).</p>"
+             "<form method=POST action=/ota enctype=multipart/form-data>"
+             "<input type=file name=update accept=.bin required>"
+             "<button>Upload</button></form>"
+             "<p>curl -F update=@GrafitoCANStepper_C3.ino.bin http://192.168.4.1/ota</p>",
+             FW_MAJOR, FW_MINOR);
+    wifiOtaServer.send(200, "text/html", page);
+  });
+
+  wifiOtaServer.on("/ota", HTTP_POST, []() {
+    if (Update.hasError()) {
+      wifiOtaServer.send(500, "text/plain", "FAIL\n");
+      wifiOtaActive = false;
+      if (mode == MODE_OTA) mode = MODE_IDLE;
+      return;
+    }
+    wifiOtaServer.send(200, "text/plain", "OK\n");
+    delay(80);
+    ESP.restart();
+  }, []() {
+    HTTPUpload &up = wifiOtaServer.upload();
+    if (up.status == UPLOAD_FILE_START) {
+      if (otaActive || wifiOtaArmed) {
+        Update.abort();
+        return;
+      }
+      wifiOtaPrepare();
+      wifiOtaArmed = true;
+      wifiOtaSawHdr = false;
+      if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+        wifiOtaActive = false;
+        wifiOtaArmed = false;
+        if (mode == MODE_OTA) mode = MODE_IDLE;
+      }
+    } else if (up.status == UPLOAD_FILE_WRITE) {
+      if (!wifiOtaArmed) return;
+      if (!wifiOtaSawHdr) {
+        wifiOtaSawHdr = true;
+        if (up.currentSize < 1 || up.buf[0] != 0xE9) {
+          Update.abort();
+          wifiOtaArmed = false;
+          wifiOtaActive = false;
+          if (mode == MODE_OTA) mode = MODE_IDLE;
+          return;
+        }
+      }
+      if (Update.write(up.buf, up.currentSize) != up.currentSize) {
+        Update.abort();
+        wifiOtaArmed = false;
+        wifiOtaActive = false;
+        if (mode == MODE_OTA) mode = MODE_IDLE;
+      }
+    } else if (up.status == UPLOAD_FILE_END) {
+      if (wifiOtaArmed) Update.end(true);
+      wifiOtaArmed = false;
+    } else if (up.status == UPLOAD_FILE_ABORTED) {
+      Update.abort();
+      wifiOtaArmed = false;
+      wifiOtaActive = false;
+      if (mode == MODE_OTA) mode = MODE_IDLE;
+    }
+  });
+
+  wifiOtaServer.begin();
+  Serial.printf("# WiFi OTA SoftAP %s  pass %s  http://192.168.4.1/  %s\n",
+                wifiOtaSsid, WIFI_OTA_PASS, ok ? "ok" : "FAIL");
+}
+
+static void wifiOtaService() {
+  wifiOtaServer.handleClient();
 }
 
 // ============================================================================
@@ -2183,18 +2526,21 @@ void setup() {
   paramsLoadNvs();
   lutLoadNvs();
   // Hard defaults for this product wiring (override stale NVS from older fw).
+  // Define GCSP_KEEP_MACHINE_NVS when flashing a tuned daisy-chain (grafting
+  // robot etc.) so invert/endstop/hold/standstill from NVS are not overwritten.
+#ifndef GCSP_KEEP_MACHINE_NVS
   params[P_ENDSTOP_ENABLE].u = 1;
   params[P_ENDSTOP_ACTIVE_HIGH].u = 1;
   params[P_ENDSTOP_ACTION].u = 1;   // stop on hit
-  // Multi-node mesh power policy (override bench NVS that left motors hot):
-  //  - never auto-enable coils at boot (host must enable() for motion)
-  //  - keep hold current low if NVS had high test values
-  //  - freewheel at standstill so enabled-but-idle uses less current
-  params[P_ENABLE_ON_BOOT].u = 0;
   if (pu(P_HOLD_CURRENT) > 5) params[P_HOLD_CURRENT].u = 5;
-  if (pu(P_RUN_CURRENT) > 40) params[P_RUN_CURRENT].u = 40;  // cap absurd bench peaks
+  if (pu(P_RUN_CURRENT) > 40) params[P_RUN_CURRENT].u = 40;
   params[P_STANDSTILL_MODE].u = 1;  // FREEWHEELING
-  Serial.println("# HOME: INPUT_PULLUP + endstop enable=1 active_high=1 action=stop (fw 1.12)");
+#endif
+  params[P_ENABLE_ON_BOOT].u = 0;
+  Serial.printf("# HOME nvs enable=%u active_high=%u action=%u\n",
+                (unsigned)pu(P_ENDSTOP_ENABLE),
+                (unsigned)pu(P_ENDSTOP_ACTIVE_HIGH),
+                (unsigned)pu(P_ENDSTOP_ACTION));
   Serial.printf("# LUT: valid=%u enabled=%u peak_INL=%.3f deg\n",
                 lutValid ? 1u : 0u, lutEnabled ? 1u : 0u, lutPeakInlDeg);
   Serial.printf("# POWER: enable_on_boot=0 hold<=%u run<=%u standstill=freewheel (fw 1.9)\n",
@@ -2247,22 +2593,30 @@ void setup() {
   if (canStart()) Serial.println("# CAN started (1 Mbps)");
   else            Serial.println("# ERROR: CAN start failed");
 
+  wifiOtaStart();
+
   sendEvent(EVT_BOOT, nodeId, (float)FW_MAJOR + FW_MINOR / 100.0f);
+  esp_ota_mark_app_valid_cancel_rollback();
 }
 
 void loop() {
   canHealthService();
-  tmcDriverService();
+  if (!otaActive) tmcDriverService();
 
   // Drain the CAN RX queue.
   twai_message_t rx;
   while (twai_receive(&rx, 0) == ESP_OK) {
     if (rx.extd) continue;
-    if (!rx.rtr) serialPrintFrame(rx.identifier, false, rx.data, rx.data_length_code);
+    uint8_t rxMsg = (uint8_t)(rx.identifier & 0x3F);
+    if (!rx.rtr && rxMsg != CMD_OTA_DATA)
+      serialPrintFrame(rx.identifier, false, rx.data, rx.data_length_code);
     dispatchFrame(rx.identifier, rx.rtr, rx.data, rx.data_length_code);
   }
 
   serialService();
+  wifiOtaService();
+  if (otaActive || wifiOtaActive) return;
+
   endstopService();
   homingService();
   lutService();
