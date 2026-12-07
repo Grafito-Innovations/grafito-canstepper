@@ -9,13 +9,37 @@ through the USB port of any board on the chain.
 
 ```
 ├── canstepper/                              # Python package (grafito-canstepper)
-├── firmware/GrafitoCANStepper_C3/           # node firmware (GCSP v1, fw 1.12)
+├── firmware/GrafitoCANStepper_C3/           # node firmware (GCSP v1, fw 1.17)
 ├── firmware/GrafitoCANStepper_C3_CANopen/   # optional CiA 301/402 SKU (fw 2.1)
 ├── examples/                                # runnable examples + machine.toml
 ├── tests/                                   # pytest suite (runs on a software sim)
 ├── model_assets/                            # assembly render, PCB drawing, STEP CAD
 └── docs/                                    # flashing, protocol, quickstart, CAD
 ```
+
+> **Security warning: Wi-Fi OTA in GCSP 1.17.** Every board running GCSP
+> 1.17 starts a Wi-Fi access point by itself at power-on, on every boot,
+> whether or not you ever use Wi-Fi OTA:
+>
+> - SSID `Grafito-XXXX` (last four hex digits of the board's MAC address),
+>   visible, 2.4 GHz channel 1.
+> - Password `grafito123`. It is hard-coded, the same on every board, and
+>   published in this repository.
+> - `http://192.168.4.1/` serves an upload page, and `POST /ota` accepts a
+>   new firmware image **without any authentication**. The only check is
+>   that the file starts with the ESP image byte `0xE9`. Nothing checks that
+>   the image is genuine Grafito firmware.
+>
+> Anyone within Wi-Fi range can join the access point and replace the
+> firmware. Not using Wi-Fi OTA does **not** remove this exposure, because
+> the access point starts at boot anyway, and 1.17 has no setting to turn it
+> off. Deploy GCSP 1.17 only in controlled environments where this risk is
+> understood and accepted. While any device is connected to the access point,
+> the board also stops printing CAN frames on its USB port, so a host on that
+> port gets no replies or telemetry until the Wi-Fi client disconnects.
+> Planned fixes are listed under
+> [Future improvements](#future-improvements-not-part-of-gcsp-117); none of
+> them is part of 1.17.
 
 ## Product links
 
@@ -82,8 +106,14 @@ node ID, enable the driver, jog, and check encoder / TMC / CAN telemetry.
   set-zero; configurable current, backoff and timeout.
 - **Closed loop** — firmware ≥1.12 plans a rest-to-rest **S-curve**
   trajectory with **velocity + acceleration feedforward** and a light
-  tracking PID on the MT6701 encoder (optional encoder LUT). All motion
-  limits are *configurable defaults*, never hard clamps.
+  tracking PID on the MT6701 encoder (optional encoder LUT). Firmware 1.17
+  gives the PID full braking authority and keeps it steering through
+  direction reversals. All motion limits are *configurable defaults*, never
+  hard clamps.
+- **Firmware updates without USB** — firmware ≥1.13 accepts a new
+  application image over CAN (frame-level procedure in
+  [docs/protocol.md](docs/protocol.md)); firmware ≥1.15 also accepts it over
+  the Wi-Fi access point (see the security warning above).
 - **On-bus leader/follower** — dual-motor gantries stay coupled with no
   host in the loop (`DualMotorAxis`).
 - **Encoder-gated dual screws** — `IndependentDualAxis` commands both
@@ -148,8 +178,16 @@ PYTHONPATH=. python3 examples/belt_move_mm.py /dev/ttyACM0 1 50 77.2 150
 python3 -m pytest
 ```
 
-Current GCSP firmware is **1.12** (S-curve + Ka + LUT; motors off at boot
-until `enable()`). Optional **CANopen 2.1** lives in
+Current GCSP firmware is **1.17** (S-curve + Ka + LUT, closed-loop braking
+authority, PID active through reversals, CAN OTA and Wi-Fi OTA; motors off at
+boot until `enable()`). Wire protocol is still GCSP v1 (`proto 1`): 1.17
+only adds new command and telemetry IDs. The Python package version (0.2.3)
+is separate from the firmware version; it uses only commands and telemetry
+that 1.17 keeps unchanged, and it has no OTA client.
+
+Optional **CANopen 2.1** is unchanged by the 1.17 update. It keeps the GCSP
+1.12 motion code (it does not get the 1.17 closed-loop changes) and starts
+no Wi-Fi access point. It lives in
 `firmware/GrafitoCANStepper_C3_CANopen/` with `GrafitoCANStepper.eds` and
 `GrafitoCANStepper_Node1.dcf` / `GrafitoCANStepper_Node2.dcf`
 (FileRevision 2, identity `0x00020100`). Discard any older 2.0 EDS — it
@@ -162,14 +200,36 @@ will not import this board. Node 2 must be flashed with
 [docs/flashing.md](docs/flashing.md) · https://docs.grafito.in/docs/flashing
 
 Firmware builds with Arduino IDE or `arduino-cli` (ESP32C3 Dev Module, USB
-CDC On Boot = Enabled; libraries: FastAccelStepper, TMC2209 janelia-arduino).
+CDC On Boot = Enabled, Partition Scheme = Default 4MB with spiffs, which the
+OTA updates need). The GCSP 1.17 release binaries were built with esp32 core
+**3.3.10**, **FastAccelStepper 1.2.7** and **TMC2209 10.1.1** (janelia-arduino).
 **Apply Vin (5–24 V, typically 24 V) before upload** — USB-C is data only and
 does not power the ESP32 for programming. CAN termination is **on by default**
 (0 Ω jumper); remove that 0 Ω on mid-chain daisy-chain nodes.
 
 ```bash
-arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
+arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=default \
   firmware/GrafitoCANStepper_C3
-arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
+arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=default \
   firmware/GrafitoCANStepper_C3
 ```
+
+Prebuilt GCSP binaries, with SHA-256 checksums, are attached to
+[GitHub Releases](https://github.com/Grafito-Innovations/grafito-canstepper/releases).
+To flash them without compiling, see
+[docs/flashing.md](docs/flashing.md#flash-a-prebuilt-release-no-compiling).
+
+## Future improvements (not part of GCSP 1.17)
+
+These address the Wi-Fi OTA limitation described at the top of this page.
+They are planned work, not features of 1.17:
+
+1. **Authentication for OTA uploads**: the board accepts a new image only
+   from a client that proves it is authorised.
+2. **Configurable Wi-Fi OTA enable/disable**: the access point stays off
+   unless Wi-Fi OTA is deliberately turned on.
+3. **Credential management**: no shared hard-coded password; per-board
+   credentials that the owner can change.
+4. **Firmware image validation**: the board checks that an uploaded image is
+   genuine Grafito firmware before it boots it, beyond the current `0xE9`
+   magic-byte check.

@@ -13,9 +13,14 @@ boards used three different connector types and are harder to cable.
 1. Apply main Vin (**5–24 V**, typically **24 V**). **USB does not power the
    ESP32 for programming** — Vin is required to flash; USB-C is data only.
 2. Flash `firmware/GrafitoCANStepper_C3` (ESP32-C3, **USB CDC On Boot: Enabled**)
-   with Vin connected. Full procedure: [flashing.md](flashing.md).
+   with Vin connected, or flash the prebuilt binaries from GitHub Releases.
+   Full procedure: [flashing.md](flashing.md).
+   > **Security warning:** GCSP 1.17 starts a Wi-Fi access point
+   > (`Grafito-XXXX`, shared password `grafito123`) at every boot that accepts
+   > firmware uploads without authentication. Deploy it only where that risk
+   > is accepted; see [flashing.md](flashing.md#8-firmware-updates-without-usb-ota).
 3. Open a serial monitor once: you should see a boot banner like  
-   `# GrafitoCANStepper fw 1.12 proto 1` and an MT6701 self-check line with a
+   `# GrafitoCANStepper fw 1.17 proto 1` and an MT6701 self-check line with a
    live angle.
 4. CAN: termination is **enabled by default** (0 Ω jumper → 120 Ω path). For
    daisy-chain mid-nodes, **remove the 0 Ω resistor**; keep termination on the
@@ -42,7 +47,7 @@ pip install grafito-canstepper
 from canstepper import CANStepperBus
 
 bus = CANStepperBus.serial("/dev/ttyACM0")
-print(bus.discover())                        # {1: '1.12'}
+print(bus.discover())                        # {1: '1.17'}
 node = bus.node(1)
 node.enable()
 print(node.get_position())                   # encoder degrees
